@@ -12,65 +12,134 @@ namespace WTFullUnitNameConverter
 {
     public partial class MainForm : Form
     {
-        string[] arguments = Environment.GetCommandLineArgs();
+        private readonly string[] arguments = Environment.GetCommandLineArgs();
+        private string[] selectedFiles = new string[0];
 
         public MainForm()
         {
             InitializeComponent();
-            openFileDialog1.Multiselect = false;
-            openFileDialog1.Title = "Select the \"units.csv\" file in the \"lang\" folder in your War Thunder directory";
-            openFileDialog1.Filter = ".csv files (*.csv)|*.csv";
+
+            openFileDialog1.Multiselect = true;
+            openFileDialog1.Title = "Select one or more \"units.csv\" files in the \"lang\" folder in your War Thunder directory";
+            openFileDialog1.Filter = "CSV files (*.csv)|*.csv";
         }
 
         private void button1_Click(object sender, EventArgs e)
         {
             openFileDialog1.FileName = "units.csv";
-            openFileDialog1.ShowDialog();
+
+            if (openFileDialog1.ShowDialog() == DialogResult.OK)
+            {
+                selectedFiles = openFileDialog1.FileNames;
+                textBox1.Lines = selectedFiles;
+            }
         }
 
         private void openFileDialog1_FileOk(object sender, CancelEventArgs e)
         {
-            textBox1.Text = openFileDialog1.FileName;
+            selectedFiles = openFileDialog1.FileNames;
+            textBox1.Lines = selectedFiles;
         }
 
         private void button2_Click(object sender, EventArgs e)
         {
-            var filename = openFileDialog1.FileName;
-            bool silent = arguments.Contains("-silent");
+            bool silent = arguments.Any(a => string.Equals(a, "-silent", StringComparison.OrdinalIgnoreCase));
+            var files = GetSelectedFiles();
 
-            if (string.IsNullOrEmpty(filename) || (!filename.Contains("units") && !filename.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)) || !File.Exists(filename))
+            ProcessFiles(files, silent);
+        }
+
+        private void ProcessFiles(IEnumerable<string> files, bool silent)
+        {
+            var fileList = files
+                .Where(f => !string.IsNullOrWhiteSpace(f))
+                .Select(f => f.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (fileList.Count == 0)
             {
                 if (!silent)
-                    MessageBox.Show("No or incorrect file selected!", "Error!");
+                    MessageBox.Show("No files selected!", "Error!");
                 return;
             }
 
-            try
+            int totalChanges = 0;
+            int processedFiles = 0;
+            var failedFiles = new List<string>();
+
+            foreach (var file in fileList)
             {
-                int changes = ProcessFile(filename);
-                if (!silent)
+                if (!IsValidCsvPath(file))
                 {
-                    if (changes > 0)
-                        MessageBox.Show($"Conversion complete — {changes} text cell changes applied. Backup created as {Path.GetFileName(filename)}.bak", "Message");
-                    else
-                        MessageBox.Show("Processed file, no changes required.", "Message");
+                    failedFiles.Add($"{file} (invalid or missing file)");
+                    continue;
+                }
+
+                try
+                {
+                    int changes = ProcessFile(file);
+                    totalChanges += changes;
+                    processedFiles++;
+                }
+                catch (IOException)
+                {
+                    failedFiles.Add($"{file} (file is in use)");
+                }
+                catch (Exception ex)
+                {
+                    failedFiles.Add($"{file} ({ex.Message})");
                 }
             }
-            catch (IOException)
+
+            if (!silent)
             {
-                if (!silent)
-                    MessageBox.Show("File is in use!", "Error!");
+                if (processedFiles == 0)
+                {
+                    MessageBox.Show(
+                        "No valid files could be processed.\n\n" + string.Join("\n", failedFiles),
+                        "Error!");
+                    return;
+                }
+
+                string message =
+                    $"Processed {processedFiles} file(s).\n" +
+                    $"Total text cell changes applied: {totalChanges}.\n" +
+                    $"Backups were created next to each modified file as <name>.bak.";
+
+                if (failedFiles.Count > 0)
+                {
+                    message += "\n\nFailed files:\n" + string.Join("\n", failedFiles);
+                }
+
+                MessageBox.Show(message, "Message");
             }
-            catch (Exception ex)
-            {
-                if (!silent)
-                    MessageBox.Show($"Error while processing file:\n{ex.Message}", "Error!");
-            }
+        }
+
+        private string[] GetSelectedFiles()
+        {
+            var fromTextBox = (textBox1.Lines ?? new string[0])
+                .Select(x => x.Trim())
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .ToArray();
+
+            if (fromTextBox.Length > 0)
+                return fromTextBox;
+
+            return selectedFiles ?? new string[0];
+        }
+
+        private bool IsValidCsvPath(string path)
+        {
+            return !string.IsNullOrWhiteSpace(path)
+                   && File.Exists(path)
+                   && path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase);
         }
 
         private int ProcessFile(string path)
         {
-            // Read CSV dynamically into a list of dictionaries preserving headers & order
+            // CsvHelper handles quoted multiline fields correctly, so a _0 name may span
+            // any number of physical lines as long as it is enclosed in quotes.
             var config = new CsvConfiguration(CultureInfo.InvariantCulture)
             {
                 Delimiter = ";",
@@ -89,14 +158,15 @@ namespace WTFullUnitNameConverter
 
                 csv.ReadHeader();
                 header = csv.HeaderRecord;
+
                 while (csv.Read())
                 {
                     var record = new Dictionary<string, string>(StringComparer.Ordinal);
                     foreach (var h in header)
                     {
-                        // Use GetField by header name to preserve empty strings rather than nulls
                         string val = "";
-                        try { val = csv.GetField(h) ?? ""; } catch { val = ""; }
+                        try { val = csv.GetField(h) ?? ""; }
+                        catch { val = ""; }
                         record[h] = val;
                     }
                     rows.Add(record);
@@ -106,10 +176,11 @@ namespace WTFullUnitNameConverter
             if (header == null || header.Length == 0)
                 throw new InvalidOperationException("CSV header could not be read.");
 
-            string idCol = header[0]; // first column is the ID column, per your CSV
+            string idCol = header[0];
 
-            // Build groups: base -> (variant -> index)
+            // Build groups: base -> (variant -> row index)
             var groups = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+
             for (int i = 0; i < rows.Count; i++)
             {
                 var name = rows[i].ContainsKey(idCol) ? rows[i][idCol] ?? "" : "";
@@ -118,24 +189,26 @@ namespace WTFullUnitNameConverter
                 if (!groups.ContainsKey(baseId))
                     groups[baseId] = new Dictionary<string, int>(StringComparer.Ordinal);
 
-                // If duplicate variants appear, keep the first occurrence (preserve order)
+                // If duplicate variants appear, keep the first occurrence
                 if (!groups[baseId].ContainsKey(variant))
                     groups[baseId][variant] = i;
             }
 
             int changes = 0;
-            // All columns except the ID column are considered "textual" and will be copied
+
+            // All columns except the ID column are considered textual data
             var copyCols = header.Where(h => !string.Equals(h, idCol, StringComparison.Ordinal)).ToArray();
 
-            // Copy helper
             void CopyFromTo(int srcIdx, int dstIdx)
             {
                 var src = rows[srcIdx];
                 var dst = rows[dstIdx];
+
                 foreach (var col in copyCols)
                 {
                     var s = src.ContainsKey(col) ? src[col] : "";
                     var d = dst.ContainsKey(col) ? dst[col] : "";
+
                     if (!string.Equals(s, d, StringComparison.Ordinal))
                     {
                         dst[col] = s;
@@ -144,35 +217,32 @@ namespace WTFullUnitNameConverter
                 }
             }
 
-            // Apply rules for every group
             foreach (var kv in groups)
             {
-                var baseId = kv.Key;
                 var variants = kv.Value;
+
                 bool has0 = variants.ContainsKey("_0");
                 bool has1 = variants.ContainsKey("_1");
                 bool has2 = variants.ContainsKey("_2");
                 bool hasshop = variants.ContainsKey("_shop");
                 bool hasplain = variants.ContainsKey("");
 
-                // Rule 1:
-                // Case A: _0, _1, _2 present & no _shop & no plain -> copy from _1 -> _2 (leave _0 as is)
-                if (has0 && has1 && has2 && (!hasshop) && (!hasplain))
+                // Case 1: _0, _1, _2 present & no _shop & no plain -> copy _1 -> _2
+                if (has0 && has1 && has2 && !hasshop && !hasplain)
                 {
                     CopyFromTo(variants["_1"], variants["_2"]);
                     continue;
                 }
 
-                // Rule 2:
-                // Case B: plain + _0, _1, _2 present & no _shop -> copy plain -> _1 and _2 (leave _0 as is)
-                if (hasplain && has0 && has1 && has2 && (!hasshop))
+                // Case 2: plain + _0, _1, _2 present & no _shop -> copy plain -> _1 and _2
+                if (hasplain && has0 && has1 && has2 && !hasshop)
                 {
                     CopyFromTo(variants[""], variants["_1"]);
                     CopyFromTo(variants[""], variants["_2"]);
                     continue;
                 }
 
-                // Rule 3: shop present -> shop replaces _1/_2 (if they exist) and plain (if it exists). Leave _0 alone.
+                // Case 3: shop present -> shop replaces _1/_2 and plain, leave _0 alone
                 if (hasshop)
                 {
                     int shopIdx = variants["_shop"];
@@ -182,34 +252,29 @@ namespace WTFullUnitNameConverter
                     continue;
                 }
 
-                // Rule 4: fallback: plain exists and _1/_2 exist but no _0 and no _shop -> copy plain -> _1/_2
-                if (hasplain && (!has0) && (!hasshop) && (has1 || has2))
+                // Case 4: fallback: plain exists and _1/_2 exist but no _0 and no _shop
+                if (hasplain && !has0 && !hasshop && (has1 || has2))
                 {
                     if (has1) CopyFromTo(variants[""], variants["_1"]);
                     if (has2) CopyFromTo(variants[""], variants["_2"]);
                     continue;
                 }
 
-                // Other combinations: leave untouched (safer)
+                // Other combinations are left untouched
             }
 
-            // If any changes were made, make a backup and write the file
             if (changes > 0)
             {
-                // Make backup
                 string bak = path + ".bak";
                 File.Copy(path, bak, true);
 
-                // Write CSV back using same header order and ';' delimiter
                 using (var writer = new StreamWriter(path))
                 using (var csvWriter = new CsvWriter(writer, config))
                 {
-                    // Write header
                     foreach (var h in header)
                         csvWriter.WriteField(h);
                     csvWriter.NextRecord();
 
-                    // Write rows in original order
                     foreach (var row in rows)
                     {
                         foreach (var h in header)
@@ -219,6 +284,7 @@ namespace WTFullUnitNameConverter
                         }
                         csvWriter.NextRecord();
                     }
+
                     csvWriter.Flush();
                 }
             }
@@ -227,8 +293,8 @@ namespace WTFullUnitNameConverter
         }
 
         /// <summary>
-        /// Split an id into (base, variant). Variant is one of: "_0", "_1", "_2", "_shop", or "" for plain.
-        /// If it doesn't match any pattern, variant will be "" (treated as plain base)
+        /// Split an id into (base, variant).
+        /// Variant is one of: "_0", "_1", "_2", "_shop", or "" for plain.
         /// </summary>
         private (string baseId, string variant) SplitVariant(string id)
         {
@@ -243,50 +309,76 @@ namespace WTFullUnitNameConverter
                 return (id.Substring(0, id.Length - 2), "_2");
             if (id.EndsWith("_shop", StringComparison.Ordinal))
                 return (id.Substring(0, id.Length - 5), "_shop");
-            // plain
+
             return (id, "");
         }
 
         public void MainForm_Load(object sender, EventArgs e)
         {
-            // CLI behaviour: same semantics as original
-            if (arguments.Length > 1)
+            var cli = ParseCommandLine();
+            if (cli.Files.Length == 0)
             {
-                // If only -silent supplied, do nothing and return
-                if (arguments.Length == 2 && arguments.Contains("-silent"))
+                if (cli.Silent)
+                    Application.Exit();
+
+                return;
+            }
+
+            selectedFiles = cli.Files;
+            textBox1.Lines = selectedFiles;
+
+            try
+            {
+                ProcessFiles(selectedFiles, cli.Silent);
+            }
+            finally
+            {
+                // Always exit if launched with CLI files
+                BeginInvoke(new Action(Application.Exit));
+            }
+        }
+
+        private (string[] Files, bool Silent) ParseCommandLine()
+        {
+            var args = arguments.Skip(1);
+
+            bool silent = false;
+            var files = new List<string>();
+
+            foreach (var arg in args)
+            {
+                if (string.Equals(arg, "-silent", StringComparison.OrdinalIgnoreCase))
                 {
-                    return;
+                    silent = true;
+                    continue;
                 }
 
-                // Otherwise the first non-exe arg is treated as file path
-                openFileDialog1.FileName = arguments[1];
-                textBox1.Text = openFileDialog1.FileName;
-
-                bool silent = arguments.Contains("-silent");
-
-                if (string.IsNullOrEmpty(openFileDialog1.FileName) || (!openFileDialog1.FileName.Contains("units") && !openFileDialog1.FileName.Contains(".csv")) || !File.Exists(openFileDialog1.FileName))
+                // Handle wildcard patterns like IFN1_01*.csv
+                if (arg.Contains("*") || arg.Contains("?"))
                 {
-                    if (!silent)
-                        MessageBox.Show("No or incorrect file selected!", "Error!");
-                    else
-                        Application.Exit();
-                }
-                else
-                {
+                    string directory = Path.GetDirectoryName(arg);
+                    if (string.IsNullOrEmpty(directory))
+                        directory = Directory.GetCurrentDirectory();
+
+                    string pattern = Path.GetFileName(arg);
+
                     try
                     {
-                        // Process once and exit (original behaviour)
-                        button2.PerformClick();
-                        Application.Exit();
+                        var matched = Directory.GetFiles(directory, pattern);
+                        files.AddRange(matched);
                     }
                     catch
                     {
-                        if (!silent)
-                            MessageBox.Show("File is in use!", "Error!");
-                        Application.Exit();
+                        // Ignore invalid patterns silently (or log if you prefer)
                     }
                 }
+                else
+                {
+                    files.Add(arg);
+                }
             }
+
+            return (files.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), silent);
         }
     }
 }
