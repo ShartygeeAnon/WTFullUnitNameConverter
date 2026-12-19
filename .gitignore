@@ -1,4 +1,6 @@
-.vs
-WTFullUnitNameConverter/obj/*
-WTFullUnitNameConverter/bin/*
-packages/*
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+artifacts/
